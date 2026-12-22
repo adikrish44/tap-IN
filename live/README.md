@@ -31,9 +31,19 @@ their offline data are untouched.
    devices stay together. Chat, presence and member roles are live too.
 5. **Voice chat for admin and listeners**, two ways to speak: **tap to
    mute/unmute** (mic stays live) or **hold to speak** (mic live only while
-   held). WebRTC peer-to-peer mesh with the server relaying signaling only;
+   held). WebRTC peer-to-peer mesh with the server relaying signaling only
+   (TURN relay fallback via `/api/ice`; override with `TURN_URLS` /
+   `TURN_USERNAME` / `TURN_CREDENTIAL`, or `DISABLE_PUBLIC_TURN=1`);
    speaking members get a green ring and the music ducks while anyone talks.
    Headphones recommended to avoid echo.
+6. Extras: floating **reactions**, real **title/artist/album/duration from
+   file tags**, **queue voting** (most-voted plays next) and **skip voting**,
+   **shuffle + repeat + crossfade**, **multiple folders/playlists** with
+   folder filter chips and search across all, **recently played**, per-listener
+   **themes**, **admin transfer** (also automatic when the admin leaves), and
+   **keep-alive + auto-rejoin**: clients ping the server so free hosting does
+   not sleep mid-room, and after a restart the admin recreates the room with
+   the same invite code while listeners rejoin automatically.
 
 Discord-inspired layout: server rail, channel sidebar (`#music-stage`,
 `#library`, `#queue`, `#chat`, `#members`), members column with roles, and a

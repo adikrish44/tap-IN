@@ -78,6 +78,7 @@
     <div id="adminPanel" class="admin-panel hidden">
       <div class="channel-group">Admin</div>
       <button id="pickFolderBtn" class="btn primary block">📁 Share music folder</button>
+      <button id="addFolderBtn" class="btn block">➕ Add another folder / playlist</button>
       <p id="folderInfo" class="hint">No folder shared yet. Files stay on this device — only the track being played is sent to the room.</p>
       <div id="uploadInfo" class="hint"></div>
       <label class="switch-row"><span>Listeners can control music</span>
@@ -94,6 +95,16 @@
       <button class="btn block voice-toggle">🎙 Tap to unmute</button>
       <button class="btn block voice-hold">✋ Hold to speak</button>
       <p class="hint voice-status">Mic is off. Tap to talk hands-free, or hold the button and speak.</p>
+      <label class="theme-row">Theme
+        <select id="themeSelect">
+          <option value="zinc">Zinc</option>
+          <option value="stone">Stone</option>
+          <option value="violet">Violet</option>
+          <option value="blue">Blue</option>
+          <option value="rose">Rose</option>
+          <option value="green">Green</option>
+        </select>
+      </label>
     </div>
 
     <footer class="me-bar">
@@ -120,9 +131,17 @@
         <h3 id="stageTitle">Nothing playing yet</h3>
         <p id="stageSub" class="hint">Admin: share a music folder, then pick a track from the library.</p>
         <div id="stageMembers" class="stage-members"></div>
+        <div id="reactionLayer" class="reaction-layer" aria-hidden="true"></div>
+        <div class="reactions" role="group" aria-label="Reactions">
+          <button data-react="🔥">🔥</button><button data-react="❤️">❤️</button>
+          <button data-react="😂">😂</button><button data-react="👏">👏</button>
+          <button data-react="🎉">🎉</button><button data-react="😮">😮</button>
+          <button data-react="💃">💃</button><button data-react="🕺">🕺</button>
+        </div>
         <div class="voice-panel stage-voice">
           <button class="btn voice-toggle">🎙 Tap to unmute</button>
           <button class="btn voice-hold">✋ Hold to speak</button>
+          <button id="skipVoteBtn" class="btn">⏭ Vote to skip</button>
           <p class="hint voice-status">Mic is off. Tap to talk hands-free, or hold the button and speak.</p>
         </div>
         <button id="enableSoundBtn" class="btn primary big hidden">🔊 Tap to enable sound</button>
@@ -132,16 +151,18 @@
     <!-- Library -->
     <section id="view-library" class="view">
       <div class="toolbar">
-        <input id="searchInput" placeholder="Search the shared folder…">
+        <input id="searchInput" placeholder="Search title, artist, album — all folders…">
         <span id="libraryHint" class="hint"></span>
       </div>
+      <div id="folderChips" class="folder-chips"></div>
+      <div id="recentBox"></div>
       <div id="trackList" class="track-list"></div>
     </section>
 
     <!-- Queue -->
     <section id="view-queue" class="view">
       <div class="toolbar">
-        <span class="hint">Up next. When the queue is empty, the library plays in order.</span>
+        <span class="hint">Up next — 👍 vote and the most-voted song plays next. Empty queue = library order.</span>
         <button id="clearQueueBtn" class="btn small">Clear</button>
       </div>
       <div id="queueList" class="track-list"></div>
@@ -178,9 +199,11 @@
     </div>
     <div class="player-center">
       <div class="controls">
+        <button id="shuffleBtn" class="ctl" title="Shuffle">🔀</button>
         <button id="prevBtn" class="ctl" title="Previous">⏮</button>
         <button id="playBtn" class="ctl play" title="Play / pause">▶</button>
         <button id="nextBtn" class="ctl" title="Next">⏭</button>
+        <button id="repeatBtn" class="ctl" title="Repeat: off / all / one">🔁</button>
       </div>
       <div class="seek-row">
         <span id="timeNow">0:00</span>

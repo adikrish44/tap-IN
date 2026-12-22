@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
@@ -176,13 +177,15 @@ public class MusicFolderPlugin extends Plugin {
                     if (DIR_MIME.equals(mime)) {
                         stack.push(new String[]{docId, item[1] + name + "/"});
                     } else if (isAudio(name, mime)) {
+                        Uri docUri = DocumentsContract
+                                .buildDocumentUriUsingTree(treeUri, docId);
                         JSObject track = new JSObject();
-                        track.put("uri", DocumentsContract
-                                .buildDocumentUriUsingTree(treeUri, docId).toString());
+                        track.put("uri", docUri.toString());
                         track.put("name", name);
                         track.put("size", size);
                         track.put("mime", mime != null ? mime : "");
                         track.put("relPath", item[1] + name);
+                        addTagMetadata(track, docUri);
                         tracks.put(track);
                     }
                 }
@@ -192,6 +195,33 @@ public class MusicFolderPlugin extends Plugin {
         result.put("folderName", folderName != null ? folderName : "Music folder");
         result.put("tracks", tracks);
         return result;
+    }
+
+    /** Real title/artist/album/duration from the file's tags, when present. */
+    private void addTagMetadata(JSObject track, Uri docUri) {
+        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        try {
+            retriever.setDataSource(getContext(), docUri);
+            putIfPresent(track, "title",
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE));
+            putIfPresent(track, "artist",
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST));
+            putIfPresent(track, "album",
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM));
+            String durationMs = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (durationMs != null) {
+                track.put("durationSec", Math.round(Long.parseLong(durationMs) / 1000.0));
+            }
+        } catch (Exception ignored) {
+            // Filename fallback happens in the web UI.
+        } finally {
+            try { retriever.release(); } catch (Exception ignored) { }
+        }
+    }
+
+    private void putIfPresent(JSObject obj, String key, String value) {
+        if (value != null && !value.trim().isEmpty()) obj.put(key, value.trim());
     }
 
     private String queryName(Uri docUri) {

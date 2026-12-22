@@ -204,6 +204,106 @@ test('voice signaling is relayed to the addressed member only', async () => {
   ctrl.abort();
 });
 
+test('reactions, queue voting and skip voting', async () => {
+  const react = await call(`/api/rooms/${code}/react`,
+    { method: 'POST', token: listener.token, body: { emoji: '🔥' } });
+  assert.equal(react.status, 200);
+  const badReact = await call(`/api/rooms/${code}/react`,
+    { method: 'POST', token: listener.token, body: { emoji: '💣' } });
+  assert.equal(badReact.status, 400);
+
+  await call(`/api/rooms/${code}/control`,
+    { method: 'POST', token: admin.token, body: { action: 'clearQueue' } });
+  await call(`/api/rooms/${code}/control`,
+    { method: 'POST', token: listener.token, body: { action: 'queue', trackId: 't2' } });
+  await call(`/api/rooms/${code}/control`,
+    { method: 'POST', token: listener.token, body: { action: 'queue', trackId: 't1' } });
+  const vote = await call(`/api/rooms/${code}/control`,
+    { method: 'POST', token: listener.token, body: { action: 'vote', trackId: 't1' } });
+  assert.equal(vote.status, 200);
+  assert.equal(vote.data.queue[0], 't1'); // most-voted first
+  assert.equal(vote.data.queueVotes.t1.length, 1);
+
+  const skip = await call(`/api/rooms/${code}/control`,
+    { method: 'POST', token: listener.token, body: { action: 'skipVote' } });
+  assert.equal(skip.status, 200);
+  assert.equal(skip.data.skipped, true);
+});
+
+test('shuffle, repeat-one and multi-folder catalog', async () => {
+  const shuffle = await call(`/api/rooms/${code}/control`,
+    { method: 'POST', token: admin.token, body: { action: 'toggleShuffle' } });
+  assert.equal(shuffle.data.playback.shuffle, true);
+  await call(`/api/rooms/${code}/control`,
+    { method: 'POST', token: admin.token, body: { action: 'toggleShuffle' } });
+  await call(`/api/rooms/${code}/control`,
+    { method: 'POST', token: admin.token, body: { action: 'cycleRepeat' } });
+  const repeat = await call(`/api/rooms/${code}/control`,
+    { method: 'POST', token: admin.token, body: { action: 'cycleRepeat' } });
+  assert.equal(repeat.data.playback.repeat, 'one');
+
+  const before = (await call(`/api/rooms/${code}/state`, { token: admin.token })).data;
+  await call(`/api/rooms/${code}/control`,
+    { method: 'POST', token: admin.token, body: { action: 'play' } });
+  await call(`/api/rooms/${code}/control`,
+    { method: 'POST', token: listener.token,
+      body: { action: 'ended', trackId: before.playback.trackId } });
+  const after = (await call(`/api/rooms/${code}/state`, { token: admin.token })).data;
+  assert.equal(after.playback.trackId, before.playback.trackId); // repeated
+  assert.equal(after.playback.status, 'playing');
+  assert.ok(after.recent.length >= 1);
+  await call(`/api/rooms/${code}/control`,
+    { method: 'POST', token: admin.token, body: { action: 'cycleRepeat' } });
+
+  const append = await call(`/api/rooms/${code}/catalog`, {
+    method: 'POST', token: admin.token,
+    body: { folderName: 'Road Trip', mode: 'append', tracks: [
+      { id: 't3', title: 'Song Three', artist: 'C', album: 'Highway',
+        size: 11, mime: 'audio/mpeg', durationSec: 201, relPath: 'Song Three.mp3' }] },
+  });
+  assert.equal(append.status, 200);
+  const state = (await call(`/api/rooms/${code}/state`, { token: listener.token })).data;
+  assert.equal(state.catalog.length, 3);
+  assert.deepEqual(state.folders, ['Music', 'Road Trip']);
+  assert.equal(state.catalog.find(t => t.id === 't3').album, 'Highway');
+  assert.equal(state.catalog.find(t => t.id === 't3').folder, 'Road Trip');
+});
+
+test('admin transfer, leave passes admin, room reclaim and ICE config', async () => {
+  const transfer = await call(`/api/rooms/${code}/members/${listener.memberId}/transfer`,
+    { method: 'POST', token: admin.token, body: {} });
+  assert.equal(transfer.status, 200);
+  let state = (await call(`/api/rooms/${code}/state`, { token: listener.token })).data;
+  assert.equal(state.members.find(m => m.id === listener.memberId).role, 'admin');
+  const back = await call(`/api/rooms/${code}/members/${admin.memberId}/transfer`,
+    { method: 'POST', token: listener.token, body: {} });
+  assert.equal(back.status, 200);
+
+  // Separate room: admin leaves -> listener becomes admin automatically.
+  const room2 = await call('/api/rooms',
+    { method: 'POST', body: { name: 'Leave Test', adminName: 'Boss', code: 'LEAVE1' } });
+  assert.equal(room2.status, 201);
+  assert.equal(room2.data.room.code, 'LEAVE1');
+  const dup = await call('/api/rooms',
+    { method: 'POST', body: { name: 'Dup', adminName: 'X', code: 'LEAVE1' } });
+  assert.equal(dup.status, 409);
+  const exists = await call('/api/rooms/LEAVE1/exists');
+  assert.equal(exists.data.exists, true);
+  const guest = await call('/api/rooms/LEAVE1/join',
+    { method: 'POST', body: { name: 'Guest' } });
+  const leave = await call('/api/rooms/LEAVE1/leave',
+    { method: 'POST', token: room2.data.token, body: {} });
+  assert.equal(leave.data.newAdminId, guest.data.memberId);
+  state = (await call('/api/rooms/LEAVE1/state', { token: guest.data.token })).data;
+  assert.equal(state.members.length, 1);
+  assert.equal(state.members[0].role, 'admin');
+
+  const ice = await call('/api/ice');
+  assert.equal(ice.status, 200);
+  assert.ok(ice.data.iceServers.some(s => JSON.stringify(s).includes('stun:')));
+  assert.ok(ice.data.iceServers.some(s => JSON.stringify(s).includes('turn:')));
+});
+
 test('web app shell is served', async () => {
   const res = await fetch(base + '/');
   assert.equal(res.status, 200);

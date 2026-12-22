@@ -197,7 +197,10 @@ function publicState(room) {
       ...t, available: room.media.has(t.id),
       hasArt: !!room.media.get(t.id)?.art,
     })),
+    folders: room.folders,
     queue: room.queue,
+    queueVotes: room.queueVotes,
+    recent: room.recent,
     playback: room.playback,
     pendingTrackId: room.pendingTrackId,
     chat: room.chat.slice(-100),
@@ -231,25 +234,53 @@ function setPlayback(room, patch) {
 function startTrack(room, trackId, positionSec = 0) {
   const track = room.catalog.find(t => t.id === trackId);
   if (!track) return false;
+  room.queue = room.queue.filter(q => q !== trackId);
+  delete room.queueVotes[trackId];
+  room.recent = [trackId, ...room.recent.filter(r => r !== trackId)].slice(0, 20);
   if (!room.media.has(trackId)) {
     room.pendingTrackId = trackId;
-    setPlayback(room, { trackId, status: 'loading', positionSec: 0, durationSec: track.durationSec || 0 });
+    setPlayback(room, { trackId, status: 'loading', positionSec: 0,
+      durationSec: track.durationSec || 0, skipVotes: [] });
     return true;
   }
   room.pendingTrackId = null;
   setPlayback(room, {
-    trackId, status: 'playing', positionSec,
+    trackId, status: 'playing', positionSec, skipVotes: [],
     durationSec: track.durationSec || room.playback.durationSec || 0,
   });
   return true;
 }
 
-function nextTrack(room, dir = 1) {
-  const order = room.queue.length ? room.queue : room.catalog.map(t => t.id);
+function nextTrack(room, dir = 1, { ended = false } = {}) {
+  const p = room.playback;
+  if (ended && p.repeat === 'one' && p.trackId) {
+    setPlayback(room, { status: 'playing', positionSec: 0, skipVotes: [] });
+    return true;
+  }
+  if (dir > 0 && room.queue.length) {
+    // Queue is kept sorted by votes, so the front is the most-voted track.
+    if (p.shuffle && room.queue.length > 1) {
+      return startTrack(room, room.queue[Math.floor(Math.random() * room.queue.length)], 0);
+    }
+    return startTrack(room, room.queue[0], 0);
+  }
+  const order = room.catalog.map(t => t.id);
   if (!order.length) return false;
-  const idx = order.indexOf(room.playback.trackId);
+  if (dir > 0 && p.shuffle && order.length > 1) {
+    const pool = order.filter(id => id !== p.trackId);
+    return startTrack(room, pool[Math.floor(Math.random() * pool.length)], 0);
+  }
+  const idx = order.indexOf(p.trackId);
+  if (ended && dir > 0 && p.repeat === 'off' && idx === order.length - 1) {
+    setPlayback(room, { status: 'paused', positionSec: p.durationSec || 0, skipVotes: [] });
+    return true;
+  }
   const next = order[(idx + dir + order.length) % order.length];
   return startTrack(room, next, 0);
+}
+function sortQueueByVotes(room) {
+  room.queue.sort((a, b) =>
+    (room.queueVotes[b]?.length || 0) - (room.queueVotes[a]?.length || 0));
 }
 
 function evictMedia(room) {
@@ -308,16 +339,43 @@ async function api(req, res, url, parts) {
   // parts: ['api', ...]
   if (parts[1] === 'time') return send(res, 200, { serverTime: now() });
   if (parts[1] === 'health') return send(res, 200, { ok: true, rooms: rooms.size });
+  if (parts[1] === 'ice' && req.method === 'GET') {
+    // Voice ICE servers: STUN always; TURN relay so voice connects on strict
+    // mobile networks too. Override with TURN_URLS/TURN_USERNAME/
+    // TURN_CREDENTIAL env vars, or DISABLE_PUBLIC_TURN=1 to turn the public
+    // relay off. Media stays DTLS-encrypted even through a relay.
+    const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+    if (process.env.TURN_URLS) {
+      iceServers.push({
+        urls: process.env.TURN_URLS.split(',').map(s => s.trim()).filter(Boolean),
+        username: process.env.TURN_USERNAME || '',
+        credential: process.env.TURN_CREDENTIAL || '',
+      });
+    } else if (!process.env.DISABLE_PUBLIC_TURN) {
+      iceServers.push({
+        urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443',
+          'turns:openrelay.metered.ca:443?transport=tcp'],
+        username: 'openrelayproject', credential: 'openrelayproject',
+      });
+    }
+    return send(res, 200, { iceServers });
+  }
 
   if (parts[1] === 'rooms' && parts.length === 2 && req.method === 'POST') {
     const body = await readJson(req);
+    // Reclaim: after a server restart/sleep, the admin recreates the room
+    // with the same invite code so existing links keep working.
+    const wanted = clean(body.code, 6).toUpperCase();
+    if (wanted && !/^[A-Z0-9]{6}$/.test(wanted)) return fail(res, 400, 'invalid room code');
+    if (wanted && rooms.has(wanted)) return fail(res, 409, 'room already exists');
     const room = {
-      code: roomCode(), name: clean(body.name, 60) || 'Music Room',
-      createdAt: now(), lastActivity: now(), folderName: null,
-      members: new Map(), catalog: [], queue: [], chat: [],
+      code: wanted || roomCode(), name: clean(body.name, 60) || 'Music Room',
+      createdAt: now(), lastActivity: now(), folderName: null, folders: [],
+      members: new Map(), catalog: [], queue: [], queueVotes: {}, recent: [], chat: [],
       media: new Map(), listeners: new Map(), pendingTrackId: null, // listeners: res -> member
       permissions: { listenersCanControl: false, listenersCanQueue: true, listenersCanChat: true },
-      playback: { trackId: null, status: 'idle', positionSec: 0, durationSec: 0, updatedAt: now() },
+      playback: { trackId: null, status: 'idle', positionSec: 0, durationSec: 0,
+        shuffle: false, repeat: 'off', skipVotes: [], updatedAt: now() },
     };
     const admin = {
       id: id(8), token: id(24), name: clean(body.adminName, 40) || 'Admin',
@@ -329,6 +387,9 @@ async function api(req, res, url, parts) {
   }
 
   if (parts[1] !== 'rooms' || !parts[2]) return fail(res, 404, 'not found');
+  if (parts[3] === 'exists' && req.method === 'GET') {
+    return send(res, 200, { exists: rooms.has(parts[2].toUpperCase()) });
+  }
   const room = rooms.get(parts[2].toUpperCase());
   if (!room) return fail(res, 404, 'room not found — check the invite code');
 
@@ -380,13 +441,25 @@ async function api(req, res, url, parts) {
     if (!adminOnly()) return fail(res, 403, 'only the admin can share a music folder');
     const body = await readJson(req);
     const tracks = Array.isArray(body.tracks) ? body.tracks.slice(0, MAX_CATALOG_TRACKS) : [];
-    room.folderName = clean(body.folderName, 120) || 'Music folder';
-    room.catalog = tracks.map(t => ({
+    const folderName = clean(body.folderName, 120) || 'Music folder';
+    const incoming = tracks.map(t => ({
       id: clean(t.id, 200), title: clean(t.title, 200) || 'Untitled',
-      artist: clean(t.artist, 120), size: Number(t.size) || 0,
+      artist: clean(t.artist, 120), album: clean(t.album, 160),
+      size: Number(t.size) || 0,
       mime: clean(t.mime, 80), durationSec: Number(t.durationSec) || 0,
-      relPath: clean(t.relPath, 300),
+      relPath: clean(t.relPath, 300), folder: clean(t.folder, 120) || folderName,
     })).filter(t => t.id);
+    if (body.mode === 'append' && room.catalog.length) {
+      // Multiple folders/playlists: merge, replacing tracks with the same id.
+      const byId = new Map(room.catalog.map(t => [t.id, t]));
+      for (const t of incoming) byId.set(t.id, t);
+      room.catalog = [...byId.values()].slice(0, MAX_CATALOG_TRACKS);
+      if (!room.folders.includes(folderName)) room.folders.push(folderName);
+    } else {
+      room.catalog = incoming;
+      room.folders = [folderName];
+    }
+    room.folderName = room.folders.join(' + ');
     const ids = new Set(room.catalog.map(t => t.id));
     room.queue = room.queue.filter(q => ids.has(q));
     for (const trackId of [...room.media.keys()]) if (!ids.has(trackId)) room.media.delete(trackId);
@@ -461,7 +534,7 @@ async function api(req, res, url, parts) {
       const elapsed = currentPosition(room);
       if (body.trackId === p.trackId && p.status === 'playing' &&
           (!p.durationSec || elapsed >= p.durationSec - 3)) {
-        nextTrack(room, 1); broadcast(room);
+        nextTrack(room, 1, { ended: true }); broadcast(room);
       }
       return send(res, 200, { ok: true });
     }
@@ -473,6 +546,30 @@ async function api(req, res, url, parts) {
         broadcast(room);
       }
       return send(res, 200, { ok: true });
+    }
+    if (action === 'vote') { // anyone may vote for a queued track
+      if (!room.queue.includes(body.trackId)) return fail(res, 404, 'track is not in the queue');
+      const votes = room.queueVotes[body.trackId] ??= [];
+      const i = votes.indexOf(member.id);
+      if (i >= 0) votes.splice(i, 1); else votes.push(member.id);
+      sortQueueByVotes(room);
+      broadcast(room);
+      return send(res, 200, { ok: true, queue: room.queue, queueVotes: room.queueVotes });
+    }
+    if (action === 'skipVote') { // anyone may vote to skip the current track
+      const p = room.playback;
+      if (!p.trackId) return send(res, 200, { ok: true, skipVotes: 0, needed: 1 });
+      const votes = p.skipVotes ??= [];
+      const i = votes.indexOf(member.id);
+      if (i >= 0) votes.splice(i, 1); else votes.push(member.id);
+      const onlineListeners = [...room.members.values()]
+        .filter(m => m.online && m.role !== 'admin').length;
+      const needed = Math.max(1, Math.floor(onlineListeners / 2) + 1);
+      let skipped = false;
+      if (votes.length >= needed) { nextTrack(room, 1); skipped = true; }
+      broadcast(room);
+      return send(res, 200, { ok: true, skipped,
+        skipVotes: room.playback.skipVotes?.length || 0, needed });
     }
     if (action === 'queue' || action === 'dequeue') {
       if (!canQueue(room, member)) return fail(res, 403, 'the admin has not allowed listeners to change the queue');
@@ -501,8 +598,20 @@ async function api(req, res, url, parts) {
           room.queue.push(body.trackId);
         }
         break;
-      case 'dequeue': room.queue = room.queue.filter(q => q !== body.trackId); break;
-      case 'clearQueue': room.queue = []; break;
+      case 'dequeue':
+        room.queue = room.queue.filter(q => q !== body.trackId);
+        delete room.queueVotes[body.trackId];
+        break;
+      case 'clearQueue': room.queue = []; room.queueVotes = {}; break;
+      case 'toggleShuffle':
+        setPlayback(room, { shuffle: !room.playback.shuffle });
+        break;
+      case 'cycleRepeat': {
+        const order = ['off', 'all', 'one'];
+        const next = order[(order.indexOf(room.playback.repeat) + 1) % order.length];
+        setPlayback(room, { repeat: next });
+        break;
+      }
       default: return fail(res, 400, 'unknown action');
     }
     broadcast(room);
@@ -542,6 +651,43 @@ async function api(req, res, url, parts) {
     broadcast(room, 'chat', msg);
     broadcast(room);
     return send(res, 201, msg);
+  }
+
+  if (parts[3] === 'react' && req.method === 'POST') {
+    const body = await readJson(req);
+    const allowed = ['🔥', '❤️', '😂', '👏', '🎉', '😮', '💃', '🕺'];
+    if (!allowed.includes(body.emoji)) return fail(res, 400, 'unknown reaction');
+    if (now() - (member.lastReactAt || 0) < 250) return send(res, 200, { ok: true, throttled: true });
+    member.lastReactAt = now();
+    broadcast(room, 'reaction',
+      { memberId: member.id, name: member.name, emoji: body.emoji, at: now() });
+    return send(res, 200, { ok: true });
+  }
+
+  if (parts[3] === 'members' && parts[5] === 'transfer' && req.method === 'POST') {
+    if (!adminOnly()) return fail(res, 403, 'only the admin can transfer admin');
+    const target = room.members.get(parts[4]);
+    if (!target || target.id === member.id) return fail(res, 404, 'member not found');
+    member.role = 'listener'; member.dj = null;
+    target.role = 'admin'; target.dj = null;
+    broadcast(room);
+    return send(res, 200, { ok: true, adminId: target.id });
+  }
+
+  if (parts[3] === 'leave' && req.method === 'POST') {
+    // Admin leaving passes admin to the longest-present online listener,
+    // so the room (and its music) does not die with them.
+    let newAdmin = null;
+    if (member.role === 'admin') {
+      newAdmin = [...room.members.values()]
+        .find(m => m.id !== member.id && m.online) ||
+        [...room.members.values()].find(m => m.id !== member.id);
+      if (newAdmin) { newAdmin.role = 'admin'; newAdmin.dj = null; }
+    }
+    room.members.delete(member.id);
+    if (!room.members.size) rooms.delete(room.code);
+    else broadcast(room);
+    return send(res, 200, { ok: true, newAdminId: newAdmin?.id || null });
   }
 
   // WebRTC voice signaling relay: admin and listeners alike may speak.

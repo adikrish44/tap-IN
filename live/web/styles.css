@@ -341,3 +341,61 @@ input[type=range]:disabled{opacity:.4;cursor:not-allowed}
   .mobile-nav button.active{color:var(--foreground)}
   .toast{bottom:170px}
 }
+
+/* Themes (shadcn color variants, per listener) */
+:root[data-theme="stone"]{--background:#0c0a09;--sidebar:#100e0c;--border:#292524;--input:#292524;--secondary:#292524;--muted:#292524;--accent:#292524;--ring:#d6d3d1;--muted-foreground:#a8a29e}
+:root[data-theme="violet"]{--primary:#8b5cf6;--primary-foreground:#ffffff;--ring:#a78bfa;--background:#0d0a14;--sidebar:#100c1a;--border:#2e2450;--input:#2e2450;--accent:#241a45;--secondary:#241a45;--muted:#241a45}
+:root[data-theme="blue"]{--primary:#3b82f6;--primary-foreground:#ffffff;--ring:#60a5fa;--background:#08111f;--sidebar:#0a1526;--border:#1e3a5f;--input:#1e3a5f;--accent:#12283f;--secondary:#12283f;--muted:#12283f}
+:root[data-theme="rose"]{--primary:#f43f5e;--primary-foreground:#ffffff;--ring:#fb7185;--background:#140a0d;--sidebar:#1a0d12;--border:#4c1d2a;--input:#4c1d2a;--accent:#33131d;--secondary:#33131d;--muted:#33131d}
+:root[data-theme="green"]{--primary:#22c55e;--primary-foreground:#052e16;--ring:#4ade80;--background:#07130c;--sidebar:#0a1a10;--border:#1c3a28;--input:#1c3a28;--accent:#12291a;--secondary:#12291a;--muted:#12291a}
+.theme-row{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  font-size:.875rem;color:var(--muted-foreground);padding:6px 2px 0}
+.theme-row select{background:var(--secondary);color:var(--foreground);
+  border:1px solid var(--border);border-radius:calc(var(--radius) - 2px);
+  padding:6px 8px;font:inherit;font-size:.8125rem}
+
+/* Reactions */
+.stage{position:relative}
+.reactions{display:flex;gap:6px;justify-content:center;margin:14px 0 4px;flex-wrap:wrap}
+.reactions button{font-size:1.3rem;padding:6px 9px;border-radius:99px;
+  border:1px solid var(--border);background:var(--secondary);transition:transform .12s}
+.reactions button:hover{transform:scale(1.18)}
+.reactions button:active{transform:scale(.94)}
+.reaction-layer{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.reaction-float{position:absolute;bottom:12%;font-size:2rem;opacity:0;
+  animation:float-up 2.6s ease-out forwards;filter:drop-shadow(0 4px 10px #000a)}
+.reaction-float small{display:block;font-size:.65rem;text-align:center;
+  color:var(--muted-foreground);font-weight:600}
+@keyframes float-up{
+  0%{transform:translateY(0) scale(.7);opacity:0}
+  12%{opacity:1;transform:translateY(-30px) scale(1.15)}
+  100%{transform:translateY(-46vh) scale(1) rotate(8deg);opacity:0}}
+
+/* Folder chips + recently played */
+.folder-chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.folder-chips:empty{display:none}
+.chip{padding:5px 12px;border-radius:99px;border:1px solid var(--border);
+  background:transparent;color:var(--muted-foreground);font-size:.8125rem;font-weight:500}
+.chip:hover{color:var(--foreground);background:var(--accent)}
+.chip.active{background:var(--primary);color:var(--primary-foreground);border-color:transparent}
+.recent-box{margin-bottom:16px}
+.recent-box h4{margin:0 0 8px;font-size:.8125rem;font-weight:600;color:var(--muted-foreground)}
+.recent-row{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px}
+.recent-card{flex:none;width:104px;cursor:pointer;text-align:left;padding:0}
+.recent-card .track-art{width:104px;height:104px;border-radius:10px;font-size:1.6rem}
+.recent-card b{display:block;font-size:.75rem;font-weight:500;margin-top:6px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.recent-card span{font-size:.7rem;color:var(--muted-foreground);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+
+/* Voting + shuffle/repeat states */
+.vote-btn{font-size:.8125rem;font-weight:600;border:1px solid var(--border);
+  border-radius:99px;padding:4px 10px;color:var(--muted-foreground);flex:none}
+.vote-btn:hover{color:var(--foreground);background:var(--accent)}
+.vote-btn.voted{background:var(--primary);color:var(--primary-foreground);border-color:transparent}
+.ctl.active{color:var(--primary);background:var(--accent)}
+.ctl .repeat-one{font-size:.62rem;font-weight:800;vertical-align:top}
+#skipVoteBtn.voted{background:var(--primary);color:var(--primary-foreground)}
+.admin-btn{font-size:.6875rem;font-weight:600;border-radius:99px;padding:3px 9px;
+  background:transparent;border:1px solid var(--border);color:var(--muted-foreground)}
+.admin-btn:hover{color:var(--foreground);background:var(--accent)}
