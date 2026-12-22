@@ -2,7 +2,8 @@
 
 A complete website (PC + mobile web) and Android app for listening together.
 The **admin shares a specific music folder from their PC or phone**; listeners
-join with an invite code and hear the same track, in sync. **Listeners can
+join by opening the admin's invite link — **no account, no login** — and hear
+the same track, in sync. **Listeners can
 control the music only if the admin allows it** — room-wide switch or
 per-person “DJ” grant, enforced on the server.
 
@@ -11,7 +12,9 @@ their offline data are untouched.
 
 ## How it works
 
-1. Admin creates a room → gets a 6-character invite code.
+1. Admin creates a room → gets a shareable invite link (`/?room=CODE`).
+   Listeners open the link, enter just a display name (remembered on their
+   device, so later links join instantly), and they're in. No sign-up.
 2. Admin taps **📁 Share music folder** and picks the folder where their music
    lives (PC: Chrome/Edge folder picker; Android app: system folder picker,
    permission remembered across restarts). Only the catalog — names and
@@ -43,7 +46,8 @@ npm test           # end-to-end permission/streaming tests
   (`render.yaml`). After pushing to GitHub, open
   `https://render.com/deploy?repo=https://github.com/adikrish44/tap-IN`,
   sign in to Render with GitHub, and click **Deploy Blueprint**. You get a
-  `https://tapin-live-….onrender.com` URL — share that + the invite code.
+  `https://tapin-live-….onrender.com` URL — the admin shares the room's
+  invite link from inside the app and listeners tap straight in.
   Free tier notes: 512 MB RAM (audio cache is capped via `MAX_ROOM_MEDIA_MB`),
   sleeps after ~15 min idle (first visit then takes ~1 min to wake; rooms are
   in-memory, so a sleep ends existing rooms), and limited monthly bandwidth —

@@ -73,6 +73,15 @@ function desiredPosition() {
 /* ---------------- Landing ---------------- */
 $('#nameInput').value = localStorage.getItem('tapin.name') || '';
 $('#serverInput').value = base;
+/* Invite link: /?room=CODE — no account or login, opening the link joins. */
+const inviteCodeFromLink =
+  (new URLSearchParams(location.search).get('room') || '').trim().toUpperCase();
+const hasInviteLink = /^[A-Z0-9]{6}$/.test(inviteCodeFromLink);
+if (hasInviteLink) {
+  $('#joinCodeInput').value = inviteCodeFromLink;
+  if (!$('#nameInput').value) $('#nameInput').focus();
+}
+const inviteLink = code => `${base || location.origin}/?room=${code}`;
 $('#saveServerBtn').onclick = async () => {
   base = $('#serverInput').value.trim().replace(/\/$/, '');
   localStorage.setItem('tapin.server', base);
@@ -107,6 +116,8 @@ $('#joinBtn').onclick = async () => {
 async function enterRoom(data, code = data.room.code) {
   session = { code, memberId: data.memberId, token: data.token, role: data.role };
   localStorage.setItem('tapin.session', JSON.stringify(session));
+  if (!base && location.protocol.startsWith('http'))
+    history.replaceState(null, '', `/?room=${code}`);
   $('#landing').classList.add('hidden');
   $('#app').classList.remove('hidden');
   $('#adminPanel').classList.toggle('hidden', !isAdmin());
@@ -117,7 +128,11 @@ async function enterRoom(data, code = data.room.code) {
 }
 function leaveRoom(clear = true) {
   events?.close(); audio.pause(); audio.removeAttribute('src'); loadedTrackId = null;
-  if (clear) { session = null; localStorage.removeItem('tapin.session'); }
+  if (clear) {
+    session = null; localStorage.removeItem('tapin.session');
+    if (!base && location.protocol.startsWith('http'))
+      history.replaceState(null, '', location.pathname);
+  }
   state = null;
   $('#app').classList.add('hidden');
   $('#landing').classList.remove('hidden');
@@ -130,10 +145,15 @@ $('#closeRoomBtn').onclick = async () => {
   leaveRoom();
 };
 $('#inviteBtn').onclick = async () => {
-  const text = `Join my tap-IN LIVE room: ${session.code}` +
-    (base ? ` — open ${base}` : ` — open ${location.origin}`);
-  try { await navigator.clipboard.writeText(text); toast('Invite copied — send it to your listeners'); }
-  catch { toast(`Invite code: ${session.code}`); }
+  const url = inviteLink(session.code);
+  try {
+    if (navigator.share) {
+      await navigator.share({ title: 'tap-IN LIVE', text: 'Join my room and listen with me 🎵', url });
+    } else {
+      await navigator.clipboard.writeText(url);
+      toast('Invite link copied — send it to your listeners');
+    }
+  } catch { toast(`Invite link: ${url}`); }
 };
 
 /* ---------------- Live state (SSE) ---------------- */
@@ -579,8 +599,14 @@ function switchView(view) {
 $$('.channel, .mobile-nav button').forEach(b => b.onclick = () => switchView(b.dataset.view));
 $('#menuBtn').onclick = () => $('.sidebar').classList.toggle('open');
 
-/* ---------------- Resume session ---------------- */
+/* ---------------- Resume session / invite link ---------------- */
 (async () => {
+  if (hasInviteLink && session?.code !== inviteCodeFromLink) {
+    if (localStorage.getItem('tapin.name')) { $('#joinBtn').click(); return; }
+    $('#landingError').textContent =
+      `You're invited to room ${inviteCodeFromLink} — just enter your name and tap Join. No account, no login.`;
+    return;
+  }
   if (!session) return;
   try {
     const data = await api(`/api/rooms/${session.code}/join`,
