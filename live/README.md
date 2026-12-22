@@ -22,7 +22,10 @@ their offline data are untouched.
 3. Anyone picks a track (admin, or a listener the admin allowed). The admin
    device automatically uploads just that one track; the server holds it
    temporarily in memory and streams it to everyone with byte-range support.
-   The next queued track is pre-sent so “next” starts instantly.
+   The next queued track is pre-sent so “next” starts instantly. The embedded
+   album picture (MP3 ID3 APIC, FLAC PICTURE, M4A covr, Ogg/Opus) is
+   extracted on upload and shown on the stage, player and library rows for
+   admin and listeners alike; tracks without one keep the letter artwork.
 4. Playback state (track, play/pause, position, seek, next/prev, queue) is
    shared over server-sent events with clock-sync + drift correction, so all
    devices stay together. Chat, presence and member roles are live too.

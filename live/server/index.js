@@ -39,6 +39,138 @@ const MIME = {
 
 const rooms = new Map(); // code -> room
 
+// ---------- Embedded album art ----------
+// Extracted on the server from the uploaded file, so admin + listeners all
+// see the same cover. Supports MP3 (ID3v2 APIC), FLAC (PICTURE block),
+// M4A/MP4 (covr atom) and Ogg/Opus (METADATA_BLOCK_PICTURE).
+const MAX_ART_BYTES = 8 * 1024 * 1024;
+function imageMime(buf) {
+  if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length > 8 && buf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
+  if (buf.length > 6 && buf.subarray(0, 4).toString('latin1') === 'GIF8') return 'image/gif';
+  if (buf.length > 12 && buf.subarray(0, 4).toString('latin1') === 'RIFF' &&
+      buf.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  if (buf.length > 2 && buf[0] === 0x42 && buf[1] === 0x4d) return 'image/bmp';
+  return null;
+}
+function artResult(buffer) {
+  if (!buffer || !buffer.length || buffer.length > MAX_ART_BYTES) return null;
+  const mime = imageMime(buffer);
+  return mime ? { buffer: Buffer.from(buffer), mime } : null;
+}
+function parseFlacPicture(buf) {
+  try {
+    let o = 0;
+    const u32 = () => { const v = buf.readUInt32BE(o); o += 4; return v; };
+    u32(); // picture type
+    const mimeLen = u32(); o += mimeLen;
+    const descLen = u32(); o += descLen;
+    o += 16; // width, height, depth, colors
+    const dataLen = u32();
+    return artResult(buf.subarray(o, o + dataLen));
+  } catch { return null; }
+}
+function artFromId3(buf) {
+  if (buf.length < 10 || buf.subarray(0, 3).toString('latin1') !== 'ID3') return null;
+  const major = buf[3];
+  if (major < 2 || major > 4) return null;
+  const tagSize = ((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) |
+    ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f);
+  let o = 10;
+  const end = Math.min(buf.length, 10 + tagSize);
+  if (major === 3 && (buf[5] & 0x40) && o + 4 <= end) o += 4 + buf.readUInt32BE(o); // extended header
+  let fallback = null;
+  while (o + 10 <= end) {
+    const frameId = buf.subarray(o, o + 4).toString('latin1');
+    if (!/^[A-Z0-9]{4}$/.test(frameId)) break;
+    const frameSize = major === 4
+      ? ((buf[o + 4] & 0x7f) << 21) | ((buf[o + 5] & 0x7f) << 14) |
+        ((buf[o + 6] & 0x7f) << 7) | (buf[o + 7] & 0x7f)
+      : buf.readUInt32BE(o + 4);
+    const frame = buf.subarray(o + 10, Math.min(end, o + 10 + frameSize));
+    o += 10 + frameSize;
+    if (frameId !== 'APIC' || frame.length < 4) continue;
+    const enc = frame[0];
+    const mimeEnd = frame.indexOf(0, 1);
+    if (mimeEnd < 0 || mimeEnd + 2 > frame.length) continue;
+    const picType = frame[mimeEnd + 1];
+    let p = mimeEnd + 2;
+    if (enc === 1 || enc === 2) { // UTF-16 description, double-null terminated
+      while (p + 1 < frame.length && !(frame[p] === 0 && frame[p + 1] === 0)) p += 2;
+      p += 2;
+    } else {
+      const descEnd = frame.indexOf(0, p);
+      if (descEnd < 0) continue;
+      p = descEnd + 1;
+    }
+    const art = artResult(frame.subarray(p));
+    if (art && picType === 3) return art; // front cover
+    if (art && !fallback) fallback = art;
+  }
+  return fallback;
+}
+function artFromFlac(buf) {
+  if (buf.length < 8 || buf.subarray(0, 4).toString('latin1') !== 'fLaC') return null;
+  let o = 4;
+  while (o + 4 <= buf.length) {
+    const last = buf[o] & 0x80, type = buf[o] & 0x7f;
+    const len = (buf[o + 1] << 16) | (buf[o + 2] << 8) | buf[o + 3];
+    const block = buf.subarray(o + 4, Math.min(buf.length, o + 4 + len));
+    if (type === 6) { const art = parseFlacPicture(block); if (art) return art; }
+    o += 4 + len;
+    if (last) break;
+  }
+  return null;
+}
+function artFromMp4(buf) {
+  const walk = (start, end, depth) => {
+    let o = start;
+    while (o + 8 <= end && depth < 8) {
+      let size = buf.readUInt32BE(o);
+      const type = buf.subarray(o + 4, o + 8).toString('latin1');
+      let header = 8;
+      if (size === 1 && o + 16 <= end) { size = Number(buf.readBigUInt64BE(o + 8)); header = 16; }
+      if (size < header || o + size > end + header) break;
+      const atomEnd = Math.min(end, o + size);
+      if (type === 'covr') {
+        // covr > data atom: size, 'data', type flags, locale, image bytes
+        let p = o + header;
+        while (p + 16 <= atomEnd) {
+          const dataSize = buf.readUInt32BE(p);
+          if (buf.subarray(p + 4, p + 8).toString('latin1') === 'data' && dataSize >= 16) {
+            const art = artResult(buf.subarray(p + 16, Math.min(atomEnd, p + dataSize)));
+            if (art) return art;
+          }
+          if (dataSize < 8) break;
+          p += dataSize;
+        }
+      } else if (['moov', 'udta', 'ilst'].includes(type)) {
+        const art = walk(o + header, atomEnd, depth + 1);
+        if (art) return art;
+      } else if (type === 'meta') {
+        const art = walk(o + header + 4, atomEnd, depth + 1); // version/flags
+        if (art) return art;
+      }
+      o += size;
+    }
+    return null;
+  };
+  try { return walk(0, buf.length, 0); } catch { return null; }
+}
+function artFromOgg(buf) {
+  const marker = 'METADATA_BLOCK_PICTURE=';
+  const idx = buf.indexOf(marker);
+  if (idx < 0) return null;
+  const b64 = /^[A-Za-z0-9+/=]+/.exec(buf.subarray(idx + marker.length, idx + marker.length + 12 * 1024 * 1024).toString('latin1'));
+  if (!b64) return null;
+  try { return parseFlacPicture(Buffer.from(b64[0], 'base64')); } catch { return null; }
+}
+function extractArt(buffer) {
+  try {
+    return artFromId3(buffer) || artFromFlac(buffer) || artFromMp4(buffer) || artFromOgg(buffer);
+  } catch { return null; }
+}
+
 const id = (n = 12) => crypto.randomBytes(n).toString('base64url');
 const now = () => Date.now();
 function roomCode() {
@@ -61,7 +193,10 @@ function publicState(room) {
         (m.dj !== false && room.permissions.listenersCanControl),
       dj: m.dj, // true = granted, false = blocked, null = follow room switch
     })),
-    catalog: room.catalog.map(t => ({ ...t, available: room.media.has(t.id) })),
+    catalog: room.catalog.map(t => ({
+      ...t, available: room.media.has(t.id),
+      hasArt: !!room.media.get(t.id)?.art,
+    })),
     queue: room.queue,
     playback: room.playback,
     pendingTrackId: room.pendingTrackId,
@@ -272,14 +407,25 @@ async function api(req, res, url, parts) {
     try { buffer = await readBody(req, MAX_TRACK_BYTES); }
     catch (e) { return fail(res, e.status || 400, 'upload too large (100 MB max per track)'); }
     if (!buffer.length) return fail(res, 400, 'empty upload');
+    const art = extractArt(buffer);
     room.media.set(trackId, {
-      buffer, at: now(),
+      buffer, at: now(), art,
       mime: req.headers['content-type']?.split(';')[0] || track.mime || 'audio/mpeg',
     });
     evictMedia(room);
     if (room.pendingTrackId === trackId) startTrack(room, trackId, 0);
     broadcast(room);
-    return send(res, 200, { ok: true, bytes: buffer.length });
+    return send(res, 200, { ok: true, bytes: buffer.length, hasArt: !!art });
+  }
+
+  if (parts[3] === 'tracks' && parts[5] === 'art' && req.method === 'GET') {
+    const media = room.media.get(decodeURIComponent(parts[4]));
+    if (!media?.art) return fail(res, 404, 'no album picture in this track');
+    res.writeHead(200, {
+      'Content-Type': media.art.mime, 'Content-Length': media.art.buffer.length,
+      'Access-Control-Allow-Origin': '*', 'Cache-Control': 'private, max-age=3600',
+    });
+    return res.end(media.art.buffer);
   }
 
   if (parts[3] === 'tracks' && parts[5] === 'audio' && req.method === 'GET') {

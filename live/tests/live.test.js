@@ -92,6 +92,43 @@ test('admin upload starts playback; listeners stream with byte ranges', async ()
   assert.equal(noAuth.status, 401);
 });
 
+test('embedded album picture is extracted and served to members', async () => {
+  // Minimal ID3v2.3 tag with an APIC (front cover) JPEG frame.
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('FAKE-JPEG-COVER'), Buffer.from([0xff, 0xd9])]);
+  const apicBody = Buffer.concat([
+    Buffer.from([0]), Buffer.from('image/jpeg\0', 'latin1'),
+    Buffer.from([3]), Buffer.from('\0', 'latin1'), jpeg,
+  ]);
+  const frameHead = Buffer.alloc(10);
+  frameHead.write('APIC', 0, 'latin1');
+  frameHead.writeUInt32BE(apicBody.length, 4);
+  const tagBody = Buffer.concat([frameHead, apicBody]);
+  const tagHead = Buffer.alloc(10);
+  tagHead.write('ID3', 0, 'latin1'); tagHead[3] = 3;
+  tagHead[6] = (tagBody.length >> 21) & 0x7f; tagHead[7] = (tagBody.length >> 14) & 0x7f;
+  tagHead[8] = (tagBody.length >> 7) & 0x7f; tagHead[9] = tagBody.length & 0x7f;
+  const mp3 = Buffer.concat([tagHead, tagBody, Buffer.from('FAKE-AUDIO')]);
+
+  const up = await call(`/api/rooms/${code}/tracks/t2/upload`,
+    { method: 'POST', token: admin.token, raw: mp3, headers: { 'Content-Type': 'audio/mpeg' } });
+  assert.equal(up.status, 200);
+  assert.equal(up.data.hasArt, true);
+
+  const state = await call(`/api/rooms/${code}/state`, { token: listener.token });
+  assert.equal(state.data.catalog.find(t => t.id === 't2').hasArt, true);
+  assert.equal(state.data.catalog.find(t => t.id === 't1').hasArt, false);
+
+  const art = await fetch(`${base}/api/rooms/${code}/tracks/t2/art?token=${listener.token}`);
+  assert.equal(art.status, 200);
+  assert.equal(art.headers.get('content-type'), 'image/jpeg');
+  assert.deepEqual(Buffer.from(await art.arrayBuffer()), jpeg);
+
+  const noAuth = await fetch(`${base}/api/rooms/${code}/tracks/t2/art`);
+  assert.equal(noAuth.status, 401);
+  const noArt = await fetch(`${base}/api/rooms/${code}/tracks/t1/art?token=${listener.token}`);
+  assert.equal(noArt.status, 404);
+});
+
 test('per-member DJ grant works even when room switch is off', async () => {
   await call(`/api/rooms/${code}/permissions`,
     { method: 'POST', token: admin.token, body: { listenersCanControl: false } });

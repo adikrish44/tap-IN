@@ -26,6 +26,8 @@ const me = () => state?.members.find(m => m.id === session?.memberId);
 const isAdmin = () => session?.role === 'admin';
 const canControl = () => !!me()?.canControl;
 const trackById = id => state?.catalog.find(t => t.id === id);
+const artUrl = t => `${base}${roomPath(`/tracks/${encodeURIComponent(t.id)}/art`)}?token=${encodeURIComponent(session.token)}`;
+let shownArtTrackId = null;
 
 function toast(msg, ms = 3200) {
   const el = $('#toast'); el.textContent = msg; el.classList.remove('hidden');
@@ -241,7 +243,9 @@ function trackRow(t, opts = {}) {
   const sub = [t.artist, t.relPath && t.relPath !== t.title ? t.relPath : '',
     t.size ? fmtSize(t.size) : '', t.available ? 'ready' : ''].filter(Boolean).join(' · ');
   return `<div class="track ${current ? 'current' : ''}" data-track="${esc(t.id)}">
-    <div class="track-art" style="background:linear-gradient(140deg,hsl(${hue(t.title)} 60% 45%),hsl(${(hue(t.title) + 70) % 360} 60% 40%))">${esc(initials(t.title))}</div>
+    <div class="track-art" style="background:linear-gradient(140deg,hsl(${hue(t.title)} 60% 45%),hsl(${(hue(t.title) + 70) % 360} 60% 40%))">${t.hasArt
+      ? `<img class="cover" src="${esc(artUrl(t))}" alt="" loading="lazy">`
+      : esc(initials(t.title))}</div>
     <div class="track-meta"><b>${esc(t.title)}</b><span>${esc(sub)}</span></div>
     ${current ? `<span class="now">${state.playback.status === 'playing' ? '▶ playing' : state.playback.status}</span>` : ''}
     ${opts.queue
@@ -265,7 +269,7 @@ function bindTrackRows(container) {
 }
 function renderLibrary() {
   const q = $('#searchInput').value.trim().toLowerCase();
-  const sig = state.catalog.map(t => t.id + (t.available ? '1' : '0')).join() +
+  const sig = state.catalog.map(t => t.id + (t.available ? '1' : '0') + (t.hasArt ? 'a' : '')).join() +
     state.playback.trackId + state.playback.status + q;
   $('#libraryHint').textContent = state.catalog.length
     ? `${state.catalog.length} tracks from ${state.folderName || 'admin folder'}`
@@ -327,9 +331,31 @@ function renderPlayer() {
   const title = t?.title || 'Nothing playing';
   $('#playerTitle').textContent = title;
   $('#stageTitle').textContent = t ? title : 'Nothing playing yet';
-  $('#playerArt').textContent = initials(title === 'Nothing playing' ? '♪' : title);
-  $('#stageArtLetter').textContent = t ? initials(title) : '♪';
-  $('#stageArt').style.background = t
+  const artKey = t?.hasArt ? t.id : null;
+  if (artKey !== shownArtTrackId) {
+    shownArtTrackId = artKey;
+    const img = $('#stageArtImg');
+    if (artKey) {
+      img.src = artUrl(t); img.classList.remove('hidden');
+      $('#stageArtLetter').classList.add('hidden');
+      $('#playerArt').innerHTML = `<img class="cover" src="${esc(artUrl(t))}" alt="">`;
+    } else {
+      img.removeAttribute('src'); img.classList.add('hidden');
+      $('#stageArtLetter').classList.remove('hidden');
+      $('#playerArt').textContent = initials(title === 'Nothing playing' ? '♪' : title);
+    }
+    if ('mediaSession' in navigator && t) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title, artist: t.artist || '', album: state.folderName || 'tap-IN LIVE',
+        artwork: artKey ? [{ src: artUrl(t), sizes: '512x512' }] : [],
+      });
+    }
+  }
+  if (!artKey) {
+    $('#playerArt').textContent = initials(title === 'Nothing playing' ? '♪' : title);
+    $('#stageArtLetter').textContent = t ? initials(title) : '♪';
+  }
+  $('#stageArt').style.background = t && !artKey
     ? `linear-gradient(140deg,hsl(${hue(title)} 65% 45%),hsl(${(hue(title) + 80) % 360} 65% 38%))` : '';
   document.querySelector('.stage').classList.toggle('playing', p.status === 'playing');
   $('#playerSub').textContent = p.status === 'loading'
