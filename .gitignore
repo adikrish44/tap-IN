@@ -1,0 +1,5 @@
+node_modules/
+live/android-builder/
+bricks/android-builder/
+pulse/android-builder/
+*.apk

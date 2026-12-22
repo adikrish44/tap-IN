@@ -1,0 +1,19 @@
+# Render Blueprint for tap-IN LIVE (live/ edition).
+# Deploy: https://render.com/deploy?repo=https://github.com/adikrish44/tap-IN
+services:
+  - type: web
+    name: tapin-live
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    dockerfilePath: ./live/Dockerfile
+    dockerContext: ./live
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Render free has 512 MB RAM; cap in-memory audio cache accordingly.
+      - key: MAX_ROOM_MEDIA_MB
+        value: "180"

@@ -1,0 +1,460 @@
+'use strict';
+/*
+ * tap-IN LIVE server — Discord-style shared listening rooms.
+ *
+ * Model:
+ *  - The ADMIN picks a music folder on their own PC or phone. Only the
+ *    catalog (names/sizes) is sent here; files stay on the admin device.
+ *  - When a track is selected, the admin client uploads just that one file.
+ *    It is held temporarily in memory and streamed to room members with
+ *    HTTP byte-range support. Nothing is kept after the room closes.
+ *  - Listeners can control playback only if the admin allows it (room-wide
+ *    switch or per-member "DJ" grant). Enforced here, not just in the UI.
+ *
+ * No dependencies: Node >= 20 standard library only (HTTP + SSE).
+ */
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const WEB_DIR = path.join(__dirname, '..', 'web');
+const MAX_TRACK_BYTES = 100 * 1024 * 1024;      // 100 MB per track
+// Cached audio per room. Keep well under the host's RAM (Render free = 512 MB).
+const MAX_ROOM_MEDIA_BYTES =
+  (Number(process.env.MAX_ROOM_MEDIA_MB) || 180) * 1024 * 1024;
+const MAX_CATALOG_TRACKS = 5000;
+const MAX_CHAT = 200;
+const ROOM_IDLE_MS = 12 * 60 * 60 * 1000;
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.json': 'application/json',
+  '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml',
+  '.png': 'image/png', '.ico': 'image/x-icon',
+  '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac',
+  '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.opus': 'audio/opus',
+  '.flac': 'audio/flac', '.webm': 'audio/webm',
+};
+
+const rooms = new Map(); // code -> room
+
+const id = (n = 12) => crypto.randomBytes(n).toString('base64url');
+const now = () => Date.now();
+function roomCode() {
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let code;
+  do { code = Array.from(crypto.randomBytes(6), b => alphabet[b % alphabet.length]).join(''); }
+  while (rooms.has(code));
+  return code;
+}
+const clean = (v, max) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+
+function publicState(room) {
+  return {
+    code: room.code, name: room.name, createdAt: room.createdAt,
+    folderName: room.folderName,
+    permissions: room.permissions,
+    members: [...room.members.values()].map(m => ({
+      id: m.id, name: m.name, role: m.role, online: m.online,
+      canControl: m.role === 'admin' || m.dj === true ||
+        (m.dj !== false && room.permissions.listenersCanControl),
+      dj: m.dj, // true = granted, false = blocked, null = follow room switch
+    })),
+    catalog: room.catalog.map(t => ({ ...t, available: room.media.has(t.id) })),
+    queue: room.queue,
+    playback: room.playback,
+    pendingTrackId: room.pendingTrackId,
+    chat: room.chat.slice(-100),
+    serverTime: now(),
+  };
+}
+
+function broadcast(room, event = 'state', data = null) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data ?? publicState(room))}\n\n`;
+  for (const res of room.listeners) { try { res.write(payload); } catch { /* gone */ } }
+  room.lastActivity = now();
+}
+
+function canControl(room, member) {
+  return member.role === 'admin' || member.dj === true ||
+    (member.dj !== false && room.permissions.listenersCanControl);
+}
+function canQueue(room, member) {
+  return canControl(room, member) || room.permissions.listenersCanQueue;
+}
+
+function currentPosition(room) {
+  const p = room.playback;
+  if (p.status !== 'playing') return p.positionSec;
+  return p.positionSec + (now() - p.updatedAt) / 1000;
+}
+function setPlayback(room, patch) {
+  room.playback = { ...room.playback, ...patch, updatedAt: now() };
+}
+
+function startTrack(room, trackId, positionSec = 0) {
+  const track = room.catalog.find(t => t.id === trackId);
+  if (!track) return false;
+  if (!room.media.has(trackId)) {
+    room.pendingTrackId = trackId;
+    setPlayback(room, { trackId, status: 'loading', positionSec: 0, durationSec: track.durationSec || 0 });
+    return true;
+  }
+  room.pendingTrackId = null;
+  setPlayback(room, {
+    trackId, status: 'playing', positionSec,
+    durationSec: track.durationSec || room.playback.durationSec || 0,
+  });
+  return true;
+}
+
+function nextTrack(room, dir = 1) {
+  const order = room.queue.length ? room.queue : room.catalog.map(t => t.id);
+  if (!order.length) return false;
+  const idx = order.indexOf(room.playback.trackId);
+  const next = order[(idx + dir + order.length) % order.length];
+  return startTrack(room, next, 0);
+}
+
+function evictMedia(room) {
+  let total = [...room.media.values()].reduce((s, m) => s + m.buffer.length, 0);
+  if (total <= MAX_ROOM_MEDIA_BYTES) return;
+  const byAge = [...room.media.entries()].sort((a, b) => a[1].at - b[1].at);
+  for (const [trackId, m] of byAge) {
+    if (total <= MAX_ROOM_MEDIA_BYTES) break;
+    if (trackId === room.playback.trackId || trackId === room.pendingTrackId) continue;
+    total -= m.buffer.length;
+    room.media.delete(trackId);
+  }
+}
+
+// ---------- HTTP helpers ----------
+function send(res, status, body, type = 'application/json') {
+  const data = type === 'application/json' ? JSON.stringify(body) : body;
+  res.writeHead(status, {
+    'Content-Type': type, 'Content-Length': Buffer.byteLength(data),
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Member-Token',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Cache-Control': 'no-store',
+  });
+  res.end(data);
+}
+const fail = (res, status, error) => send(res, status, { error });
+
+function readBody(req, limit = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let size = 0;
+    req.on('data', c => {
+      size += c.length;
+      if (size > limit) { reject(Object.assign(new Error('too large'), { status: 413 })); req.destroy(); }
+      else chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+async function readJson(req) {
+  const buf = await readBody(req);
+  if (!buf.length) return {};
+  try { return JSON.parse(buf.toString('utf8')); }
+  catch { throw Object.assign(new Error('invalid JSON'), { status: 400 }); }
+}
+
+function auth(req, url, room) {
+  const token = req.headers['x-member-token'] || url.searchParams.get('token') || '';
+  for (const m of room.members.values()) if (m.token === token) return m;
+  return null;
+}
+
+// ---------- API ----------
+async function api(req, res, url, parts) {
+  // parts: ['api', ...]
+  if (parts[1] === 'time') return send(res, 200, { serverTime: now() });
+  if (parts[1] === 'health') return send(res, 200, { ok: true, rooms: rooms.size });
+
+  if (parts[1] === 'rooms' && parts.length === 2 && req.method === 'POST') {
+    const body = await readJson(req);
+    const room = {
+      code: roomCode(), name: clean(body.name, 60) || 'Music Room',
+      createdAt: now(), lastActivity: now(), folderName: null,
+      members: new Map(), catalog: [], queue: [], chat: [],
+      media: new Map(), listeners: new Set(), pendingTrackId: null,
+      permissions: { listenersCanControl: false, listenersCanQueue: true, listenersCanChat: true },
+      playback: { trackId: null, status: 'idle', positionSec: 0, durationSec: 0, updatedAt: now() },
+    };
+    const admin = {
+      id: id(8), token: id(24), name: clean(body.adminName, 40) || 'Admin',
+      role: 'admin', dj: null, online: false,
+    };
+    room.members.set(admin.id, admin);
+    rooms.set(room.code, room);
+    return send(res, 201, { room: publicState(room), memberId: admin.id, token: admin.token, role: 'admin' });
+  }
+
+  if (parts[1] !== 'rooms' || !parts[2]) return fail(res, 404, 'not found');
+  const room = rooms.get(parts[2].toUpperCase());
+  if (!room) return fail(res, 404, 'room not found — check the invite code');
+
+  if (parts[3] === 'join' && req.method === 'POST') {
+    const body = await readJson(req);
+    // Rejoin with an existing token (refresh / app restart) keeps identity+role.
+    if (body.token) {
+      const existing = [...room.members.values()].find(m => m.token === body.token);
+      if (existing) {
+        return send(res, 200, { room: publicState(room), memberId: existing.id, token: existing.token, role: existing.role });
+      }
+    }
+    const member = {
+      id: id(8), token: id(24), name: clean(body.name, 40) || 'Listener',
+      role: 'listener', dj: null, online: false,
+    };
+    room.members.set(member.id, member);
+    broadcast(room);
+    return send(res, 201, { room: publicState(room), memberId: member.id, token: member.token, role: 'listener' });
+  }
+
+  const member = auth(req, url, room);
+  if (!member) return fail(res, 401, 'invalid or missing member token');
+  const adminOnly = () => member.role === 'admin';
+
+  if (parts[3] === 'state' && req.method === 'GET') return send(res, 200, publicState(room));
+
+  if (parts[3] === 'events' && req.method === 'GET') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store',
+      Connection: 'keep-alive', 'Access-Control-Allow-Origin': '*',
+      'X-Accel-Buffering': 'no',
+    });
+    member.online = true;
+    room.listeners.add(res);
+    res.write(`event: state\ndata: ${JSON.stringify(publicState(room))}\n\n`);
+    broadcast(room);
+    const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* gone */ } }, 25000);
+    req.on('close', () => {
+      clearInterval(ping);
+      room.listeners.delete(res);
+      member.online = false;
+      broadcast(room);
+    });
+    return;
+  }
+
+  if (parts[3] === 'catalog' && req.method === 'POST') {
+    if (!adminOnly()) return fail(res, 403, 'only the admin can share a music folder');
+    const body = await readJson(req);
+    const tracks = Array.isArray(body.tracks) ? body.tracks.slice(0, MAX_CATALOG_TRACKS) : [];
+    room.folderName = clean(body.folderName, 120) || 'Music folder';
+    room.catalog = tracks.map(t => ({
+      id: clean(t.id, 200), title: clean(t.title, 200) || 'Untitled',
+      artist: clean(t.artist, 120), size: Number(t.size) || 0,
+      mime: clean(t.mime, 80), durationSec: Number(t.durationSec) || 0,
+      relPath: clean(t.relPath, 300),
+    })).filter(t => t.id);
+    const ids = new Set(room.catalog.map(t => t.id));
+    room.queue = room.queue.filter(q => ids.has(q));
+    for (const trackId of [...room.media.keys()]) if (!ids.has(trackId)) room.media.delete(trackId);
+    if (room.playback.trackId && !ids.has(room.playback.trackId)) {
+      setPlayback(room, { trackId: null, status: 'idle', positionSec: 0 });
+      room.pendingTrackId = null;
+    }
+    broadcast(room);
+    return send(res, 200, { ok: true, tracks: room.catalog.length });
+  }
+
+  if (parts[3] === 'tracks' && parts[5] === 'upload' && req.method === 'POST') {
+    if (!adminOnly()) return fail(res, 403, 'only the admin device can upload tracks');
+    const trackId = decodeURIComponent(parts[4]);
+    const track = room.catalog.find(t => t.id === trackId);
+    if (!track) return fail(res, 404, 'track is not in the shared catalog');
+    let buffer;
+    try { buffer = await readBody(req, MAX_TRACK_BYTES); }
+    catch (e) { return fail(res, e.status || 400, 'upload too large (100 MB max per track)'); }
+    if (!buffer.length) return fail(res, 400, 'empty upload');
+    room.media.set(trackId, {
+      buffer, at: now(),
+      mime: req.headers['content-type']?.split(';')[0] || track.mime || 'audio/mpeg',
+    });
+    evictMedia(room);
+    if (room.pendingTrackId === trackId) startTrack(room, trackId, 0);
+    broadcast(room);
+    return send(res, 200, { ok: true, bytes: buffer.length });
+  }
+
+  if (parts[3] === 'tracks' && parts[5] === 'audio' && req.method === 'GET') {
+    const media = room.media.get(decodeURIComponent(parts[4]));
+    if (!media) return fail(res, 404, 'track not uploaded yet — waiting for the admin device');
+    const total = media.buffer.length;
+    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+    const headers = {
+      'Content-Type': media.mime, 'Accept-Ranges': 'bytes',
+      'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store',
+    };
+    if (range && (range[1] || range[2])) {
+      let start = range[1] ? parseInt(range[1], 10) : 0;
+      let end = range[2] ? parseInt(range[2], 10) : total - 1;
+      if (!range[1]) { start = Math.max(0, total - parseInt(range[2], 10)); end = total - 1; }
+      if (start > end || start >= total) {
+        res.writeHead(416, { 'Content-Range': `bytes */${total}` }); return res.end();
+      }
+      end = Math.min(end, total - 1);
+      res.writeHead(206, { ...headers, 'Content-Range': `bytes ${start}-${end}/${total}`, 'Content-Length': end - start + 1 });
+      return res.end(media.buffer.subarray(start, end + 1));
+    }
+    res.writeHead(200, { ...headers, 'Content-Length': total });
+    return res.end(media.buffer);
+  }
+
+  if (parts[3] === 'control' && req.method === 'POST') {
+    const body = await readJson(req);
+    const action = body.action;
+    // Track-ended may come from any member, but only when it really ended.
+    if (action === 'ended') {
+      const p = room.playback;
+      const elapsed = currentPosition(room);
+      if (body.trackId === p.trackId && p.status === 'playing' &&
+          (!p.durationSec || elapsed >= p.durationSec - 3)) {
+        nextTrack(room, 1); broadcast(room);
+      }
+      return send(res, 200, { ok: true });
+    }
+    if (action === 'duration') { // any member may report measured duration
+      if (body.trackId === room.playback.trackId && Number(body.durationSec) > 0) {
+        const t = room.catalog.find(x => x.id === body.trackId);
+        if (t && !t.durationSec) t.durationSec = Number(body.durationSec);
+        room.playback.durationSec = Number(body.durationSec);
+        broadcast(room);
+      }
+      return send(res, 200, { ok: true });
+    }
+    if (action === 'queue' || action === 'dequeue') {
+      if (!canQueue(room, member)) return fail(res, 403, 'the admin has not allowed listeners to change the queue');
+    } else if (!canControl(room, member)) {
+      return fail(res, 403, 'the admin has not allowed listeners to control music');
+    }
+    switch (action) {
+      case 'select': if (!startTrack(room, body.trackId, 0)) return fail(res, 404, 'track not found'); break;
+      case 'play':
+        if (body.trackId && body.trackId !== room.playback.trackId) startTrack(room, body.trackId, 0);
+        else if (room.playback.trackId) {
+          if (room.media.has(room.playback.trackId)) {
+            setPlayback(room, { status: 'playing', positionSec: currentPosition(room) });
+          } else startTrack(room, room.playback.trackId, 0);
+        }
+        break;
+      case 'pause': setPlayback(room, { status: 'paused', positionSec: currentPosition(room) }); break;
+      case 'seek': setPlayback(room, { positionSec: Math.max(0, Number(body.positionSec) || 0) }); break;
+      case 'next': nextTrack(room, 1); break;
+      case 'prev':
+        if (currentPosition(room) > 4) setPlayback(room, { positionSec: 0 });
+        else nextTrack(room, -1);
+        break;
+      case 'queue':
+        if (room.catalog.some(t => t.id === body.trackId) && !room.queue.includes(body.trackId)) {
+          room.queue.push(body.trackId);
+        }
+        break;
+      case 'dequeue': room.queue = room.queue.filter(q => q !== body.trackId); break;
+      case 'clearQueue': room.queue = []; break;
+      default: return fail(res, 400, 'unknown action');
+    }
+    broadcast(room);
+    return send(res, 200, { ok: true, playback: room.playback, pendingTrackId: room.pendingTrackId });
+  }
+
+  if (parts[3] === 'permissions' && req.method === 'POST') {
+    if (!adminOnly()) return fail(res, 403, 'only the admin can change permissions');
+    const body = await readJson(req);
+    for (const k of ['listenersCanControl', 'listenersCanQueue', 'listenersCanChat']) {
+      if (typeof body[k] === 'boolean') room.permissions[k] = body[k];
+    }
+    broadcast(room);
+    return send(res, 200, { ok: true, permissions: room.permissions });
+  }
+
+  if (parts[3] === 'members' && parts[5] === 'dj' && req.method === 'POST') {
+    if (!adminOnly()) return fail(res, 403, 'only the admin can grant control');
+    const target = room.members.get(parts[4]);
+    if (!target) return fail(res, 404, 'member not found');
+    const body = await readJson(req);
+    target.dj = body.dj === true ? true : body.dj === false ? false : null;
+    broadcast(room);
+    return send(res, 200, { ok: true });
+  }
+
+  if (parts[3] === 'chat' && req.method === 'POST') {
+    if (member.role !== 'admin' && !room.permissions.listenersCanChat) {
+      return fail(res, 403, 'chat is turned off by the admin');
+    }
+    const body = await readJson(req);
+    const text = clean(body.text, 500);
+    if (!text) return fail(res, 400, 'empty message');
+    const msg = { id: id(8), memberId: member.id, name: member.name, role: member.role, text, at: now() };
+    room.chat.push(msg);
+    if (room.chat.length > MAX_CHAT) room.chat = room.chat.slice(-MAX_CHAT);
+    broadcast(room, 'chat', msg);
+    broadcast(room);
+    return send(res, 201, msg);
+  }
+
+  if (parts[3] === 'close' && req.method === 'POST') {
+    if (!adminOnly()) return fail(res, 403, 'only the admin can close the room');
+    broadcast(room, 'closed', { code: room.code });
+    for (const res2 of room.listeners) { try { res2.end(); } catch { /* gone */ } }
+    rooms.delete(room.code);
+    return send(res, 200, { ok: true });
+  }
+
+  return fail(res, 404, 'not found');
+}
+
+// ---------- Static web app ----------
+function serveStatic(req, res, url) {
+  let rel = decodeURIComponent(url.pathname);
+  if (rel === '/') rel = '/index.html';
+  const file = path.normalize(path.join(WEB_DIR, rel));
+  if (!file.startsWith(WEB_DIR) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    const index = path.join(WEB_DIR, 'index.html');
+    if (!fs.existsSync(index)) return fail(res, 404, 'not found');
+    res.writeHead(200, { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-cache' });
+    return res.end(fs.readFileSync(index));
+  }
+  res.writeHead(200, {
+    'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
+    'Cache-Control': rel === '/index.html' ? 'no-cache' : 'public, max-age=3600',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(fs.readFileSync(file));
+}
+
+function createServer() {
+  return http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (req.method === 'OPTIONS') return send(res, 204, '');
+    try {
+      if (url.pathname.startsWith('/api/')) {
+        await api(req, res, url, url.pathname.split('/').filter(Boolean));
+      } else serveStatic(req, res, url);
+    } catch (e) {
+      if (!res.headersSent) fail(res, e.status || 500, e.message || 'server error');
+    }
+  });
+}
+
+// Drop idle rooms (and their in-memory audio) after 12h.
+setInterval(() => {
+  for (const [code, room] of rooms) {
+    if (now() - room.lastActivity > ROOM_IDLE_MS) rooms.delete(code);
+  }
+}, 60 * 60 * 1000).unref();
+
+if (require.main === module) {
+  const port = Number(process.env.PORT) || 3000;
+  createServer().listen(port, '0.0.0.0', () => {
+    console.log(`tap-IN LIVE listening on http://localhost:${port}`);
+    console.log('On the same Wi-Fi, listeners can open http://<this-PC-IP>:' + port);
+  });
+}
+
+module.exports = { createServer, rooms };
