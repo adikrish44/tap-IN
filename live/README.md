@@ -30,6 +30,10 @@ their offline data are untouched.
 Discord-inspired layout: server rail, channel sidebar (`#music-stage`,
 `#library`, `#queue`, `#chat`, `#members`), members column with roles, and a
 persistent bottom player. Fully responsive with a mobile bottom nav.
+Visual design follows the **shadcn/ui** design system (ui.shadcn.com) — zinc
+dark tokens, and its button/input/card/badge/avatar/switch/slider/sidebar
+component styles, applied in plain CSS since this edition is dependency-free
+vanilla JS rather than React/Tailwind.
 
 ## Run it (PC website)
 
