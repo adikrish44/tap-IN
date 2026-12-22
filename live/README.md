@@ -29,6 +29,11 @@ their offline data are untouched.
 4. Playback state (track, play/pause, position, seek, next/prev, queue) is
    shared over server-sent events with clock-sync + drift correction, so all
    devices stay together. Chat, presence and member roles are live too.
+5. **Voice chat for admin and listeners**, two ways to speak: **tap to
+   mute/unmute** (mic stays live) or **hold to speak** (mic live only while
+   held). WebRTC peer-to-peer mesh with the server relaying signaling only;
+   speaking members get a green ring and the music ducks while anyone talks.
+   Headphones recommended to avoid echo.
 
 Discord-inspired layout: server rail, channel sidebar (`#music-stage`,
 `#library`, `#queue`, `#chat`, `#members`), members column with roles, and a

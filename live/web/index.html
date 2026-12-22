@@ -89,6 +89,13 @@
       <button id="closeRoomBtn" class="btn danger block small">Close room</button>
     </div>
 
+    <div class="voice-panel">
+      <div class="channel-group">Voice — everyone can speak</div>
+      <button class="btn block voice-toggle">🎙 Tap to unmute</button>
+      <button class="btn block voice-hold">✋ Hold to speak</button>
+      <p class="hint voice-status">Mic is off. Tap to talk hands-free, or hold the button and speak.</p>
+    </div>
+
     <footer class="me-bar">
       <div class="avatar" id="meAvatar">?</div>
       <div class="me-meta"><b id="meName">—</b><span id="meRole">—</span></div>
@@ -113,6 +120,11 @@
         <h3 id="stageTitle">Nothing playing yet</h3>
         <p id="stageSub" class="hint">Admin: share a music folder, then pick a track from the library.</p>
         <div id="stageMembers" class="stage-members"></div>
+        <div class="voice-panel stage-voice">
+          <button class="btn voice-toggle">🎙 Tap to unmute</button>
+          <button class="btn voice-hold">✋ Hold to speak</button>
+          <p class="hint voice-status">Mic is off. Tap to talk hands-free, or hold the button and speak.</p>
+        </div>
         <button id="enableSoundBtn" class="btn primary big hidden">🔊 Tap to enable sound</button>
       </div>
     </section>

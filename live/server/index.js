@@ -207,7 +207,7 @@ function publicState(room) {
 
 function broadcast(room, event = 'state', data = null) {
   const payload = `event: ${event}\ndata: ${JSON.stringify(data ?? publicState(room))}\n\n`;
-  for (const res of room.listeners) { try { res.write(payload); } catch { /* gone */ } }
+  for (const res of room.listeners.keys()) { try { res.write(payload); } catch { /* gone */ } }
   room.lastActivity = now();
 }
 
@@ -315,7 +315,7 @@ async function api(req, res, url, parts) {
       code: roomCode(), name: clean(body.name, 60) || 'Music Room',
       createdAt: now(), lastActivity: now(), folderName: null,
       members: new Map(), catalog: [], queue: [], chat: [],
-      media: new Map(), listeners: new Set(), pendingTrackId: null,
+      media: new Map(), listeners: new Map(), pendingTrackId: null, // listeners: res -> member
       permissions: { listenersCanControl: false, listenersCanQueue: true, listenersCanChat: true },
       playback: { trackId: null, status: 'idle', positionSec: 0, durationSec: 0, updatedAt: now() },
     };
@@ -363,7 +363,7 @@ async function api(req, res, url, parts) {
       'X-Accel-Buffering': 'no',
     });
     member.online = true;
-    room.listeners.add(res);
+    room.listeners.set(res, member);
     res.write(`event: state\ndata: ${JSON.stringify(publicState(room))}\n\n`);
     broadcast(room);
     const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* gone */ } }, 25000);
@@ -544,10 +544,29 @@ async function api(req, res, url, parts) {
     return send(res, 201, msg);
   }
 
+  // WebRTC voice signaling relay: admin and listeners alike may speak.
+  // Voice media itself flows peer-to-peer; the server only forwards
+  // offer/answer/ICE messages to the addressed member's event stream.
+  if (parts[3] === 'signal' && req.method === 'POST') {
+    const body = await readJson(req);
+    const to = clean(body.to, 100);
+    if (!to || to === member.id || !room.members.has(to) ||
+        !body.data || typeof body.data !== 'object') {
+      return fail(res, 400, 'invalid signal');
+    }
+    const payload = `event: signal\ndata: ${JSON.stringify({ from: member.id, data: body.data })}\n\n`;
+    let delivered = 0;
+    for (const [res2, m2] of room.listeners) {
+      if (m2.id !== to) continue;
+      try { res2.write(payload); delivered++; } catch { /* gone */ }
+    }
+    return send(res, 200, { ok: true, delivered });
+  }
+
   if (parts[3] === 'close' && req.method === 'POST') {
     if (!adminOnly()) return fail(res, 403, 'only the admin can close the room');
     broadcast(room, 'closed', { code: room.code });
-    for (const res2 of room.listeners) { try { res2.end(); } catch { /* gone */ } }
+    for (const res2 of room.listeners.keys()) { try { res2.end(); } catch { /* gone */ } }
     rooms.delete(room.code);
     return send(res, 200, { ok: true });
   }

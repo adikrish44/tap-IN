@@ -162,6 +162,48 @@ test('queue, chat and rejoin keep identity', async () => {
   assert.equal(rejoined.data.room.chat.at(-1).text, 'this one 🔥');
 });
 
+test('voice signaling is relayed to the addressed member only', async () => {
+  const ctrl = new AbortController();
+  const events = await fetch(`${base}/api/rooms/${code}/events?token=${listener.token}`,
+    { signal: ctrl.signal });
+  assert.equal(events.status, 200);
+  const reader = events.body.getReader();
+  const decoder = new TextDecoder();
+  let received = '';
+  const reading = (async () => {
+    while (!received.includes('voice-offer-123')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      received += decoder.decode(value, { stream: true });
+    }
+  })();
+
+  const sent = await call(`/api/rooms/${code}/signal`, {
+    method: 'POST', token: admin.token,
+    body: { to: listener.memberId, data: { type: 'description', description: { type: 'offer', sdp: 'voice-offer-123' } } },
+  });
+  assert.equal(sent.status, 200);
+  assert.equal(sent.data.delivered, 1);
+
+  // Listeners can signal back too (both sides may speak).
+  const back = await call(`/api/rooms/${code}/signal`, {
+    method: 'POST', token: listener.token,
+    body: { to: admin.memberId, data: { type: 'ice', candidate: { candidate: 'x' } } },
+  });
+  assert.equal(back.status, 200);
+
+  const invalid = await call(`/api/rooms/${code}/signal`, {
+    method: 'POST', token: admin.token, body: { to: 'nobody', data: { type: 'ice' } },
+  });
+  assert.equal(invalid.status, 400);
+
+  await Promise.race([reading, new Promise((_, rej) =>
+    setTimeout(() => rej(new Error('signal not received over SSE')), 3000))]);
+  assert.match(received, /event: signal/);
+  assert.match(received, new RegExp(`"from":"${admin.memberId}"`));
+  ctrl.abort();
+});
+
 test('web app shell is served', async () => {
   const res = await fetch(base + '/');
   assert.equal(res.status, 200);

@@ -129,6 +129,7 @@ async function enterRoom(data, code = data.room.code) {
   if (isAdmin()) restoreNativeFolder();
 }
 function leaveRoom(clear = true) {
+  voiceTeardown();
   events?.close(); audio.pause(); audio.removeAttribute('src'); loadedTrackId = null;
   if (clear) {
     session = null; localStorage.removeItem('tapin.session');
@@ -166,6 +167,7 @@ function connectEvents() {
     $('#syncStatus').textContent = '● live'; $('#syncStatus').classList.add('ok');
     applyState(JSON.parse(e.data));
   });
+  events.addEventListener('signal', e => onVoiceSignal(JSON.parse(e.data)));
   events.addEventListener('closed', () => { toast('The admin closed the room'); leaveRoom(); });
   events.onerror = () => {
     $('#syncStatus').textContent = 'reconnecting…'; $('#syncStatus').classList.remove('ok');
@@ -175,7 +177,7 @@ function connectEvents() {
 function applyState(next) {
   state = next;
   renderHead(); renderMembers(); renderLibrary(); renderQueue(); renderChat();
-  renderPlayer(); syncAudio();
+  renderPlayer(); syncAudio(); voiceSyncMembers();
   if (isAdmin()) { maybeUploadPending(); maybePrefetchNext(); }
 }
 
@@ -213,7 +215,7 @@ function memberHtml(m) {
   const djBtn = isAdmin() && m.role !== 'admin'
     ? `<button class="dj-btn ${m.dj === true ? 'on' : ''}" data-dj="${m.id}"
          title="Allow this listener to control music">${m.dj === true ? 'DJ ✓' : 'Allow DJ'}</button>` : '';
-  return `<div class="member ${m.online ? '' : 'offline'}">
+  return `<div class="member ${m.online ? '' : 'offline'}" data-member-id="${esc(m.id)}">
     <div class="avatar" style="background:hsl(${hue(m.name)} 55% 45%)">${esc(initials(m.name))}
       <span class="dot ${m.online ? 'on' : ''}"></span></div>
     <div class="member-meta"><b>${esc(m.name)}${m.id === session.memberId ? ' (you)' : ''}</b>
@@ -226,7 +228,7 @@ function renderMembers() {
   $('#memberList').innerHTML = sorted.map(memberHtml).join('');
   $('#memberListMobile').innerHTML = sorted.map(memberHtml).join('');
   $('#stageMembers').innerHTML = sorted.map(m =>
-    `<div class="stage-member ${m.online ? '' : 'offline'}">
+    `<div class="stage-member ${m.online ? '' : 'offline'}" data-member-id="${esc(m.id)}">
        <div class="avatar" style="background:hsl(${hue(m.name)} 55% 45%)">${esc(initials(m.name))}</div>
        ${m.role === 'admin' ? '<span class="crown">👑</span>' : ''}${esc(m.name)}</div>`).join('');
   $$('[data-dj]').forEach(btn => btn.onclick = async () => {
@@ -610,6 +612,201 @@ for (const [el, key] of [['#permControl', 'listenersCanControl'],
     } catch (err) { toast(err.message); e.target.checked = !e.target.checked; }
   };
 }
+
+/* ---------------- Voice chat (admin + listeners) ----------------
+ * Two ways to speak, for everyone in the room:
+ *  1. Tap to mute/unmute — mic stays live until tapped again.
+ *  2. Hold to speak — mic is live only while the button is held.
+ * Media flows peer-to-peer (WebRTC mesh); the server only relays signaling. */
+const voice = { stream: null, peers: new Map(), toggleOn: false, holding: false,
+  ctx: null, localAnalyser: null, levelTimer: null, ducked: false };
+const micTrack = () => voice.stream?.getAudioTracks()[0] || null;
+
+function setVoiceUI() {
+  $$('.voice-toggle').forEach(b => {
+    b.classList.toggle('on', voice.toggleOn);
+    b.textContent = voice.toggleOn ? '🎙 Mic on — tap to mute' : '🎙 Tap to unmute';
+  });
+  $$('.voice-hold').forEach(b => {
+    b.classList.toggle('active', voice.holding);
+    b.textContent = voice.holding ? '🎙 Speaking… release to mute' : '✋ Hold to speak';
+  });
+  $$('.voice-status').forEach(el => {
+    el.textContent = voice.toggleOn ? '🔴 Mic is live — everyone in the room can hear you.'
+      : voice.holding ? '🎙 Speaking while you hold the button…'
+      : 'Mic is off. Tap to talk hands-free, or hold the button and speak.';
+  });
+}
+async function ensureMic() {
+  if (voice.stream) return true;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    toast('🎙 Mic needs a secure (https) page in a modern browser');
+    return false;
+  }
+  try {
+    voice.stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch {
+    toast('🎙 Mic permission denied — allow the microphone to speak');
+    return false;
+  }
+  micTrack().enabled = false;
+  voice.localAnalyser = makeAnalyser(voice.stream);
+  for (const peer of voice.peers.values()) addMicToPeer(peer);
+  return true;
+}
+function addMicToPeer(peer) {
+  if (!voice.stream || peer.sender) return;
+  peer.sender = peer.pc.addTrack(micTrack(), voice.stream);
+}
+const sendSignal = (to, data) =>
+  api(roomPath('/signal'), { method: 'POST', body: { to, data } }).catch(() => {});
+
+function ensurePeer(memberId) {
+  if (voice.peers.has(memberId)) return voice.peers.get(memberId);
+  const pc = new RTCPeerConnection({
+    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  const peer = { pc, polite: session.memberId < memberId, makingOffer: false,
+    ignoreOffer: false, sender: null, audioEl: null, analyser: null };
+  voice.peers.set(memberId, peer);
+  pc.onicecandidate = e => {
+    if (e.candidate) sendSignal(memberId, { type: 'ice', candidate: e.candidate });
+  };
+  pc.onnegotiationneeded = async () => {
+    try {
+      peer.makingOffer = true;
+      await pc.setLocalDescription();
+      sendSignal(memberId, { type: 'description', description: pc.localDescription });
+    } catch { /* renegotiate on next change */ }
+    finally { peer.makingOffer = false; }
+  };
+  pc.ontrack = e => {
+    const stream = e.streams[0] || new MediaStream([e.track]);
+    if (!peer.audioEl) {
+      peer.audioEl = document.createElement('audio');
+      peer.audioEl.autoplay = true; peer.audioEl.playsInline = true;
+      document.body.append(peer.audioEl);
+    }
+    peer.audioEl.srcObject = stream;
+    peer.audioEl.play().catch(() => {});
+    peer.analyser = makeAnalyser(stream);
+  };
+  if (voice.stream) addMicToPeer(peer);
+  return peer;
+}
+function closePeer(memberId) {
+  const peer = voice.peers.get(memberId);
+  if (!peer) return;
+  peer.pc.close(); peer.audioEl?.remove();
+  voice.peers.delete(memberId);
+}
+function voiceSyncMembers() {
+  if (!session || !state || typeof RTCPeerConnection === 'undefined') return;
+  const ids = new Set(state.members.map(m => m.id));
+  for (const m of state.members) if (m.id !== session.memberId) ensurePeer(m.id);
+  for (const id of [...voice.peers.keys()]) if (!ids.has(id)) closePeer(id);
+}
+async function onVoiceSignal({ from, data }) {
+  if (!session || from === session.memberId) return;
+  const peer = ensurePeer(from), pc = peer.pc;
+  try {
+    if (data.type === 'description') {
+      const collision = data.description.type === 'offer' &&
+        (peer.makingOffer || pc.signalingState !== 'stable');
+      peer.ignoreOffer = !peer.polite && collision;
+      if (peer.ignoreOffer) return;
+      await pc.setRemoteDescription(data.description);
+      if (data.description.type === 'offer') {
+        await pc.setLocalDescription();
+        sendSignal(from, { type: 'description', description: pc.localDescription });
+      }
+    } else if (data.type === 'ice') {
+      try { await pc.addIceCandidate(data.candidate); }
+      catch (e) { if (!peer.ignoreOffer) throw e; }
+    }
+  } catch (e) { console.warn('voice signal', e); }
+}
+function voiceTeardown() {
+  voice.stream?.getTracks().forEach(t => t.stop());
+  voice.stream = null; voice.toggleOn = false; voice.holding = false;
+  voice.localAnalyser = null;
+  for (const id of [...voice.peers.keys()]) closePeer(id);
+  if (voice.levelTimer) { clearInterval(voice.levelTimer); voice.levelTimer = null; }
+  setVoiceUI();
+}
+
+/* Speaking indicators + duck the music while anyone talks */
+function makeAnalyser(stream) {
+  try {
+    voice.ctx ??= new (window.AudioContext || window.webkitAudioContext)();
+    voice.ctx.resume().catch(() => {});
+    const analyser = voice.ctx.createAnalyser();
+    analyser.fftSize = 512;
+    voice.ctx.createMediaStreamSource(stream).connect(analyser);
+    if (!voice.levelTimer) voice.levelTimer = setInterval(updateSpeaking, 160);
+    return analyser;
+  } catch { return null; }
+}
+function levelOf(analyser) {
+  if (!analyser) return 0;
+  const buf = new Uint8Array(analyser.fftSize);
+  analyser.getByteTimeDomainData(buf);
+  let sum = 0;
+  for (const v of buf) sum += ((v - 128) / 128) ** 2;
+  return Math.sqrt(sum / buf.length);
+}
+function updateSpeaking() {
+  if (!session) return;
+  let anyone = false;
+  const mark = (memberId, speaking) => {
+    if (speaking) anyone = true;
+    $$(`[data-member-id="${memberId}"]`).forEach(el =>
+      el.classList.toggle('speaking', speaking));
+  };
+  mark(session.memberId, !!micTrack()?.enabled && levelOf(voice.localAnalyser) > 0.02);
+  for (const [id, peer] of voice.peers) mark(id, levelOf(peer.analyser) > 0.02);
+  if (anyone !== voice.ducked) {
+    voice.ducked = anyone;
+    const sliderVol = ($('#volumeBar')?.value ?? 90) / 100;
+    audio.volume = anyone ? Math.min(sliderVol, 0.22) : sliderVol;
+  }
+}
+
+$$('.voice-toggle').forEach(btn => btn.onclick = async () => {
+  if (voice.toggleOn) {
+    voice.toggleOn = false;
+    if (!voice.holding && micTrack()) micTrack().enabled = false;
+  } else {
+    if (!await ensureMic()) return;
+    voice.toggleOn = true;
+    micTrack().enabled = true;
+    voiceSyncMembers();
+  }
+  setVoiceUI();
+});
+$$('.voice-hold').forEach(btn => {
+  let down = false;
+  btn.addEventListener('pointerdown', async e => {
+    e.preventDefault(); down = true;
+    if (voice.holding) return;
+    if (!await ensureMic() || !down) return; // released while asking permission
+    voice.holding = true;
+    micTrack().enabled = true;
+    voiceSyncMembers();
+    setVoiceUI();
+  });
+  const stop = () => {
+    down = false;
+    if (!voice.holding) return;
+    voice.holding = false;
+    if (!voice.toggleOn && micTrack()) micTrack().enabled = false;
+    setVoiceUI();
+  };
+  for (const ev of ['pointerup', 'pointerleave', 'pointercancel'])
+    btn.addEventListener(ev, stop);
+  btn.addEventListener('contextmenu', e => e.preventDefault());
+});
+setVoiceUI();
 
 /* ---------------- View switching ---------------- */
 const VIEW_TITLES = { stage: '🔊 music-stage', library: '# library', queue: '# queue',

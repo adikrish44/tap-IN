@@ -151,7 +151,21 @@ input:focus-visible{border-color:var(--ring);
   border-radius:50%;background:var(--foreground);transition:left .15s,background .15s}
 .switch:checked{background:var(--primary)}
 .switch:checked::after{left:22px;background:var(--primary-foreground)}
-.me-bar{margin-top:auto;border-top:1px solid var(--border);
+/* Voice: tap-to-toggle + hold-to-speak */
+.voice-panel{padding:0 12px 12px;margin-top:auto}
+.voice-panel .channel-group{padding-left:4px}
+.voice-panel .btn{margin-bottom:8px}
+.voice-status{margin:2px 2px 0}
+.voice-toggle.on{background:var(--green);color:#052e16;border-color:transparent;font-weight:600}
+.voice-toggle.on:hover{background:#4ade80}
+.voice-hold{touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.voice-hold.active{background:var(--primary);color:var(--primary-foreground);transform:scale(.98)}
+.stage-voice{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:4px auto 16px;max-width:480px}
+.stage-voice .btn{flex:1;min-width:180px;margin:0}
+.stage-voice .voice-status{flex-basis:100%}
+.speaking .avatar,.stage-member.speaking{box-shadow:0 0 0 2px var(--background),0 0 0 4px var(--green)}
+.member.speaking{background:#14532d55}
+.me-bar{border-top:1px solid var(--border);
   display:flex;align-items:center;gap:10px;padding:12px}
 /* shadcn Avatar */
 .avatar{width:36px;height:36px;border-radius:50%;background:var(--muted);
